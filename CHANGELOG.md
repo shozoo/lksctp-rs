@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 <!-- next-header -->
 ## [Unreleased] - ReleaseDate
 
+## [0.3.0] - 2026-12-15
+
 ### Added
 - Batched message I/O with `sendmmsg(2)` / `recvmmsg(2)`: `send_mmsg` and
   `recv_mmsg` on `SctpSocket`, `SctpStream`, and `SctpEndpoint`, with the new
