@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 <!-- next-header -->
 ## [Unreleased] - ReleaseDate
 
+### Added
+- Batched message I/O with `sendmmsg(2)` / `recvmmsg(2)`: `send_mmsg` and
+  `recv_mmsg` on `SctpSocket`, `SctpStream`, and `SctpEndpoint`, with the new
+  `SendMsg` and `RecvEntry` types. A batch receive waits only for the first
+  item and reassembles notifications that span several buffers.
+
 ## [0.2.0] - 2026-10-20
 
 ### Added

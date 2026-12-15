@@ -7,7 +7,7 @@ use crate::EventType;
 use crate::net::common::{self, Io};
 use crate::net::stream::SctpStream;
 use crate::socket::SctpSocket;
-use crate::types::{AssocId, Family, InitParams, RecvMsg, SendInfo, Style};
+use crate::types::{AssocId, Family, InitParams, RecvEntry, RecvMsg, SendInfo, SendMsg, Style};
 
 /// A one-to-many (`SOCK_SEQPACKET`) SCTP socket carrying multiple
 /// associations, integrated with the tokio reactor.
@@ -122,6 +122,38 @@ impl SctpEndpoint {
     /// suspending the future.
     pub async fn recv_msg_from(&self, buf: &mut [u8]) -> io::Result<(RecvMsg, Option<SocketAddr>)> {
         common::read_op(&self.io, |s| s.recv_msg(buf, true)).await
+    }
+
+    /// Sends several messages with one `sendmmsg(2)` call, returning how
+    /// many were sent (always a prefix of `msgs`).
+    ///
+    /// Waits until the socket is writable (an empty `msgs` returns 0 at
+    /// once), then submits the batch; a full send buffer ends it early, so
+    /// loop on `&msgs[sent..]` to send them all. See [`SctpSocket::send_mmsg`] for the error semantics.
+    /// Cancellation is safe: messages are only sent by a syscall that
+    /// completes without suspending the future, and the count is returned.
+    #[doc(alias = "sendmmsg")]
+    pub async fn send_mmsg(&self, msgs: &[SendMsg<'_>]) -> io::Result<usize> {
+        common::send_mmsg(&self.io, msgs).await
+    }
+
+    /// Receives several messages or notifications with one `recvmmsg(2)`
+    /// call, one per buffer in `bufs`, replacing the contents of `out`.
+    ///
+    /// Waits for the first item, then takes whatever else is already
+    /// queued; with no buffers it returns 0 at once. Data payloads are in
+    /// `bufs[entry.buf_index][..len]`; see
+    /// [`SctpSocket::recv_mmsg`] for the details. The single-reader advice
+    /// of [`recv_msg`](Self::recv_msg) applies.
+    /// Cancellation is safe: each receive attempt completes without
+    /// suspending the future.
+    #[doc(alias = "recvmmsg")]
+    pub async fn recv_mmsg<B: AsMut<[u8]>>(
+        &self,
+        bufs: &mut [B],
+        out: &mut Vec<RecvEntry>,
+    ) -> io::Result<usize> {
+        common::recv_mmsg(&self.io, bufs, out).await
     }
 
     /// Detaches one association into its own one-to-one [`SctpStream`]

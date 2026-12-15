@@ -10,7 +10,7 @@ use std::net::{Shutdown, SocketAddr};
 
 use crate::types::{
     AssocId, AssocInfo, AssocStats, AssocStatus, EventType, Family, InitParams, PeerAddrInfo,
-    PeerAddrParams, RecvMsg, RtoInfo, SackInfo, SendInfo, Style,
+    PeerAddrParams, RecvEntry, RecvMsg, RtoInfo, SackInfo, SendInfo, SendMsg, Style,
 };
 
 pub(crate) enum Socket {}
@@ -74,6 +74,18 @@ impl Socket {
         _buf: &mut [u8],
         _want_from: bool,
     ) -> io::Result<(RecvMsg, Option<SocketAddr>)> {
+        match *self {}
+    }
+
+    pub(crate) fn send_mmsg(&self, _msgs: &[SendMsg<'_>]) -> io::Result<usize> {
+        match *self {}
+    }
+
+    pub(crate) fn recv_mmsg<B: AsMut<[u8]>>(
+        &self,
+        _bufs: &mut [B],
+        _out: &mut Vec<RecvEntry>,
+    ) -> io::Result<usize> {
         match *self {}
     }
 

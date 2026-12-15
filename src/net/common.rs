@@ -99,6 +99,29 @@ where
     }
 }
 
+/// `sendmmsg` once writable. An empty batch returns at once, since it
+/// would neither send anything nor clear readiness.
+pub(crate) async fn send_mmsg(io: &Io, msgs: &[crate::SendMsg<'_>]) -> io::Result<usize> {
+    if msgs.is_empty() {
+        return Ok(0);
+    }
+    write_op(io, |s| s.send_mmsg(msgs)).await
+}
+
+/// `recvmmsg` once readable. No buffers means nothing to receive, so it
+/// returns at once.
+pub(crate) async fn recv_mmsg<B: AsMut<[u8]>>(
+    io: &Io,
+    bufs: &mut [B],
+    out: &mut Vec<crate::RecvEntry>,
+) -> io::Result<usize> {
+    if bufs.is_empty() {
+        out.clear();
+        return Ok(0);
+    }
+    read_op(io, |s| s.recv_mmsg(bufs, out)).await
+}
+
 /// Waits for a non-blocking connect to complete by observing the
 /// association-change notification stream.
 ///
