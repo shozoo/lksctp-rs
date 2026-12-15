@@ -6,7 +6,7 @@ use std::net::{Shutdown, SocketAddr};
 use crate::imp;
 use crate::types::{
     AssocId, AssocInfo, AssocStats, AssocStatus, EventType, Family, InitParams, PeerAddrInfo,
-    PeerAddrParams, RecvMsg, RtoInfo, SackInfo, SendInfo, Style,
+    PeerAddrParams, RecvEntry, RecvMsg, RtoInfo, SackInfo, SendInfo, SendMsg, Style,
 };
 
 /// A synchronous SCTP socket (one-to-one or one-to-many style).
@@ -144,6 +144,97 @@ impl SctpSocket {
     /// address the message arrived from (useful on one-to-many sockets).
     pub fn recv_msg_from(&self, buf: &mut [u8]) -> io::Result<(RecvMsg, Option<SocketAddr>)> {
         self.inner.recv_msg(buf, true)
+    }
+
+    /// Sends several messages with one `sendmmsg(2)` call, returning how
+    /// many were sent.
+    ///
+    /// Each [`SendMsg`] is delivered like a separate
+    /// [`send_msg`](Self::send_msg) / [`send_msg_to`](Self::send_msg_to);
+    /// batching only saves system calls. The messages sent are always a
+    /// prefix of `msgs`, so on a short count resend `&msgs[sent..]`. At
+    /// most 1024 messages are submitted per call.
+    ///
+    /// An error is returned only when the first message fails. If a later
+    /// message fails, the kernel returns the count sent before it and
+    /// discards the error; resending the remainder reports it. On a
+    /// non-blocking socket a full send buffer likewise ends the batch early.
+    ///
+    /// ```no_run
+    /// # fn main() -> std::io::Result<()> {
+    /// use lksctp::{Family, SctpSocket, SendInfo, SendMsg, Style};
+    ///
+    /// let sock = SctpSocket::new(Family::Ipv4, Style::OneToOne)?;
+    /// sock.connect(&"127.0.0.1:3868".parse().unwrap())?;
+    /// let info = SendInfo::default();
+    /// let msgs = [SendMsg::new(b"one", info), SendMsg::new(b"two", info)];
+    /// let mut sent = 0;
+    /// while sent < msgs.len() {
+    ///     sent += sock.send_mmsg(&msgs[sent..])?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[doc(alias = "sendmmsg")]
+    pub fn send_mmsg(&self, msgs: &[SendMsg<'_>]) -> io::Result<usize> {
+        self.inner.send_mmsg(msgs)
+    }
+
+    /// Receives several messages or notifications with one `recvmmsg(2)`
+    /// call, one per buffer in `bufs`.
+    ///
+    /// `out` is cleared and filled with one [`RecvEntry`] per item, in
+    /// arrival order; the return value is `out.len()`. Each entry has the
+    /// same meaning as a [`recv_msg_from`](Self::recv_msg_from) result, and
+    /// data payloads are in `bufs[entry.buf_index][..len]`. A data message
+    /// larger than its buffer is delivered partially (`eor: false`) and
+    /// continues in the next buffer, as with repeated `recv_msg` calls. A
+    /// notification larger than its buffer is reassembled from the
+    /// following buffers (and, if the batch ends first, from the socket).
+    ///
+    /// The call waits only for the first item, as `recv_msg` would
+    /// (blocking mode and [`recv_timeout`](Self::set_recv_timeout) apply),
+    /// and then takes whatever else is already queued without waiting
+    /// (`MSG_WAITFORONE`). At most 1024 buffers are used per call. After
+    /// end-of-association, the EOF entry is the last one.
+    ///
+    /// If an error occurs after some items were received, those items are
+    /// returned and the error is reported by a later receive. Likewise, a
+    /// notification that cannot be reassembled or parsed is skipped: its
+    /// error is returned at once if nothing else was received, and
+    /// otherwise by the next [`recv_msg`](Self::recv_msg) or `recv_mmsg`
+    /// call, so the items received with it are not lost. An empty `bufs`
+    /// returns 0 without receiving. The single-reader advice of `recv_msg`
+    /// applies.
+    ///
+    /// ```no_run
+    /// # fn main() -> std::io::Result<()> {
+    /// use lksctp::{Family, RecvMsg, SctpSocket, Style};
+    ///
+    /// let sock = SctpSocket::new(Family::Ipv4, Style::OneToOne)?;
+    /// sock.connect(&"127.0.0.1:3868".parse().unwrap())?;
+    /// let mut bufs = vec![vec![0u8; 4096]; 16];
+    /// let mut entries = Vec::new();
+    /// sock.recv_mmsg(&mut bufs, &mut entries)?;
+    /// for entry in &entries {
+    ///     match &entry.msg {
+    ///         RecvMsg::Data { len, .. } => {
+    ///             let payload = &bufs[entry.buf_index][..*len];
+    ///             println!("{} bytes", payload.len());
+    ///         }
+    ///         RecvMsg::Notification(n) => println!("{n:?}"),
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[doc(alias = "recvmmsg")]
+    pub fn recv_mmsg<B: AsMut<[u8]>>(
+        &self,
+        bufs: &mut [B],
+        out: &mut Vec<RecvEntry>,
+    ) -> io::Result<usize> {
+        self.inner.recv_mmsg(bufs, out)
     }
 
     // -- socket options ------------------------------------------------------

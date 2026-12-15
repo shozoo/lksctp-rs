@@ -1,23 +1,131 @@
 //! Linux implementation of the socket operations, calling into the kernel
 //! directly via libc syscall wrappers. No lksctp-tools (libsctp) involved.
 
+use std::cell::RefCell;
 use std::io;
 use std::mem::{self, MaybeUninit};
 use std::net::{Shutdown, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::thread::LocalKey;
 
 use crate::addr;
 use crate::cmsg;
-use crate::notification;
+use crate::notification::{self, Notification};
 use crate::sys;
 use crate::types::{
     AssocId, AssocInfo, AssocStats, AssocStatus, EventType, Family, InitParams, PeerAddrInfo,
-    PeerAddrParams, RcvInfo, RecvMsg, RtoInfo, SackInfo, SendInfo, Style,
+    PeerAddrParams, RcvInfo, RecvEntry, RecvMsg, RtoInfo, SackInfo, SendInfo, SendMsg, Style,
 };
 
-pub(crate) struct Socket {
-    fd: OwnedFd,
+// -- buffer sizes ------------------------------------------------------------
+
+/// Room for any sockaddr this crate packs or the kernel reports.
+const NAME_SPACE: usize = 128;
+
+/// Control buffer for sending one SCTP_SNDINFO cmsg.
+const SND_CMSG_SPACE: usize = cmsg::space(size_of::<sys::sctp_sndinfo>());
+
+/// Received control messages: room for SCTP_RCVINFO plus slack for
+/// SCTP_NXTINFO or anything else the kernel decides to attach.
+const RCV_CMSG_SPACE: usize = 192;
+
+/// Most messages handed to one `sendmmsg`/`recvmmsg` call; the kernel
+/// clamps `vlen` to `UIO_MAXIOV` (1024) anyway.
+const MAX_MMSG: usize = 1024;
+
+/// Storage for one sockaddr filled in by the kernel.
+type NameBuf = [u8; NAME_SPACE];
+
+/// Storage for one sockaddr this crate packs for the kernel.
+type PackedAddr = [u8; addr::SOCKADDR_IN6_LEN];
+
+/// Keeps cmsg buffers safely aligned for the kernel's cmsghdr writes.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct CmsgBuf<const N: usize>([u8; N]);
+
+/// Backing storage one `sendmmsg` entry points into.
+struct SendSlot {
+    name: PackedAddr,
+    namelen: usize,
+    control: CmsgBuf<SND_CMSG_SPACE>,
+    controllen: usize,
+    iov: libc::iovec,
 }
+
+/// Backing storage one `recvmmsg` entry points into.
+struct RecvSlot {
+    name: NameBuf,
+    control: CmsgBuf<RCV_CMSG_SPACE>,
+    iov: libc::iovec,
+}
+
+/// Per-entry storage and headers for one batch call, kept per thread and
+/// reused so that a steady stream of batches allocates (and zero-fills)
+/// nothing: only growth to a larger batch than seen before on the thread
+/// allocates. The pointers left behind from an earlier call are never read;
+/// every call rewrites the entries it uses before the syscall.
+///
+/// Retained size is bounded by `MAX_MMSG` entries: about 400 KiB for
+/// receive plus 160 KiB for send, per thread that used a full batch.
+struct MmsgScratch<S> {
+    slots: Vec<S>,
+    hdrs: Vec<libc::mmsghdr>,
+}
+
+impl<S> MmsgScratch<S> {
+    const fn new() -> Self {
+        MmsgScratch {
+            slots: Vec::new(),
+            hdrs: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static SEND_SCRATCH: RefCell<MmsgScratch<SendSlot>> = const { RefCell::new(MmsgScratch::new()) };
+    static RECV_SCRATCH: RefCell<MmsgScratch<RecvSlot>> = const { RefCell::new(MmsgScratch::new()) };
+}
+
+/// Runs `f` with this thread's scratch, or with a fresh one if it is in
+/// use (never expected) or already destroyed (thread teardown).
+fn with_scratch<S: 'static, R>(
+    key: &'static LocalKey<RefCell<MmsgScratch<S>>>,
+    f: impl FnOnce(&mut MmsgScratch<S>) -> R,
+) -> R {
+    let mut f = Some(f);
+    let done = key.try_with(|cell| {
+        let mut scratch = cell.try_borrow_mut().ok()?;
+        Some((f.take().expect("called once"))(&mut scratch))
+    });
+    match done {
+        Ok(Some(r)) => r,
+        _ => (f.take().expect("called once"))(&mut MmsgScratch::new()),
+    }
+}
+
+/// Points `hdrs` at the first `n` slots, one header each. All pointers come
+/// from one base pointer, so they stay valid together; `fill` sets the
+/// header fields.
+fn build_hdrs<S>(
+    slots: &mut [S],
+    hdrs: &mut Vec<libc::mmsghdr>,
+    n: usize,
+    fill: impl Fn(*mut S, &mut libc::msghdr),
+) {
+    debug_assert!(n <= slots.len());
+    let base = slots.as_mut_ptr();
+    hdrs.clear();
+    hdrs.extend((0..n).map(|i| {
+        let mut hdr: libc::mmsghdr = unsafe { mem::zeroed() };
+        fill(unsafe { base.add(i) }, &mut hdr.msg_hdr);
+        hdr
+    }));
+}
+
+// -- syscall results ---------------------------------------------------------
 
 fn cvt(ret: libc::c_int) -> io::Result<libc::c_int> {
     if ret < 0 {
@@ -44,6 +152,18 @@ fn checked_buffer_size(size: usize) -> io::Result<i32> {
     })
 }
 
+/// Byte length of a packed address list, which the bindx/connectx options
+/// take as an `int`; a list too long for that is refused rather than
+/// truncated.
+fn packed_len(len: usize) -> io::Result<i32> {
+    i32::try_from(len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "address list exceeds i32::MAX bytes",
+        )
+    })
+}
+
 /// Interprets a failed `SCTP_SOCKOPT_CONNECTX3`. `EINPROGRESS` means
 /// "establishment continues in the background" on a non-blocking socket,
 /// but the kernel returns the same value on a *blocking* socket whose
@@ -62,16 +182,61 @@ fn classify_connectx_error(error: io::Error, fl_flags: i32) -> io::Result<()> {
     }
 }
 
-/// Control buffer for sending one SCTP_SNDINFO cmsg.
-const SND_CMSG_SPACE: usize = cmsg::space(size_of::<sys::sctp_sndinfo>());
+// -- message headers -----------------------------------------------------------
 
-/// Received control messages: room for SCTP_RCVINFO plus slack for
-/// SCTP_NXTINFO or anything else the kernel decides to attach.
-const RCV_CMSG_SPACE: usize = 192;
+/// Writes the SCTP_SNDINFO cmsg for `info` into `control`, returning the
+/// control length to report in `msg_controllen`.
+fn write_sndinfo(control: &mut CmsgBuf<SND_CMSG_SPACE>, info: &SendInfo) -> usize {
+    let sndinfo = info.to_sys();
+    let sndinfo_bytes: [u8; size_of::<sys::sctp_sndinfo>()] = unsafe { mem::transmute(sndinfo) };
+    cmsg::write(
+        &mut control.0,
+        sys::IPPROTO_SCTP,
+        sys::SCTP_CMSG_SNDINFO,
+        &sndinfo_bytes,
+    )
+}
 
-/// Keeps stack cmsg buffers safely aligned for the kernel's cmsghdr writes.
-#[repr(C, align(8))]
-struct CmsgBuf<const N: usize>([u8; N]);
+/// Extracts the SCTP_RCVINFO cmsg, if present, from received control data.
+fn read_rcvinfo(control: &[u8]) -> Option<RcvInfo> {
+    let mut info = None;
+    for (level, ty, data) in cmsg::iter(control) {
+        if level == sys::IPPROTO_SCTP
+            && ty == sys::SCTP_CMSG_RCVINFO
+            && data.len() >= size_of::<sys::sctp_rcvinfo>()
+        {
+            let raw: sys::sctp_rcvinfo =
+                unsafe { std::ptr::read_unaligned(data.as_ptr() as *const sys::sctp_rcvinfo) };
+            info = Some(RcvInfo::from_sys(&raw));
+        }
+    }
+    info
+}
+
+/// Decodes a sockaddr of `len` bytes the kernel wrote into `name`; `None`
+/// when it reported no address.
+fn read_from(name: &[u8], len: libc::socklen_t) -> Option<SocketAddr> {
+    let len = (len as usize).min(name.len());
+    if len == 0 {
+        return None;
+    }
+    addr::read_sockaddr(&name[..len]).map(|(a, _)| a)
+}
+
+/// The first `len` bytes (clamped to the buffer) of storage the kernel
+/// filled in, without having zeroed it beforehand.
+///
+/// # Safety
+/// The kernel must have written at least that many bytes of `buf`.
+unsafe fn kernel_written<T>(buf: &MaybeUninit<T>, len: usize) -> &[u8] {
+    let len = len.min(size_of::<T>());
+    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) }
+}
+
+/// Like [`read_from`], for calls that must report an address.
+fn require_addr(name: &[u8], len: libc::socklen_t, what: &'static str) -> io::Result<SocketAddr> {
+    read_from(name, len).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, what))
+}
 
 /// Packs `addr` into a kernel sockaddr_storage; zeroed when `None`
 /// (meaning "association/endpoint default" for per-address sockopts).
@@ -83,7 +248,115 @@ fn pack_optional_addr(addr: Option<&SocketAddr>) -> sys::sockaddr_storage {
     storage
 }
 
+/// The received control length, bounded by the buffer this crate supplied.
+// `msg_controllen` is `size_t` on glibc but `socklen_t` on musl.
+#[allow(clippy::unnecessary_cast)]
+fn controllen(hdr: &libc::msghdr) -> usize {
+    (hdr.msg_controllen as usize).min(RCV_CMSG_SPACE)
+}
+
+fn is_notification(hdr: &libc::msghdr) -> bool {
+    hdr.msg_flags & sys::MSG_NOTIFICATION != 0
+}
+
+fn is_eor(hdr: &libc::msghdr) -> bool {
+    hdr.msg_flags & sys::MSG_EOR != 0
+}
+
+impl SendSlot {
+    fn zeroed() -> SendSlot {
+        SendSlot {
+            name: [0; addr::SOCKADDR_IN6_LEN],
+            namelen: 0,
+            control: CmsgBuf([0; SND_CMSG_SPACE]),
+            controllen: 0,
+            iov: libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            },
+        }
+    }
+
+    /// Points the slot at `msg`, writing only the bytes the kernel reads.
+    fn fill(&mut self, msg: &SendMsg<'_>) {
+        self.iov = libc::iovec {
+            iov_base: msg.buf().as_ptr() as *mut libc::c_void,
+            iov_len: msg.buf().len(),
+        };
+        self.controllen = write_sndinfo(&mut self.control, msg.info());
+        self.namelen = match msg.addr() {
+            Some(a) => addr::write_sockaddr(&a, &mut self.name),
+            None => 0,
+        };
+    }
+}
+
+impl RecvSlot {
+    fn zeroed() -> RecvSlot {
+        RecvSlot {
+            name: [0; NAME_SPACE],
+            control: CmsgBuf([0; RCV_CMSG_SPACE]),
+            iov: libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            },
+        }
+    }
+
+    /// The first `len` received bytes (clamped to the buffer).
+    ///
+    /// # Safety
+    /// The caller's buffer this slot points into must still be exclusively
+    /// borrowed and not otherwise accessed.
+    unsafe fn data(&self, len: usize) -> &[u8] {
+        let len = len.min(self.iov.iov_len);
+        unsafe { std::slice::from_raw_parts(self.iov.iov_base as *const u8, len) }
+    }
+}
+
+// -- the socket ----------------------------------------------------------------
+
+pub(crate) struct Socket {
+    fd: OwnedFd,
+    deferred: DeferredError,
+}
+
+/// An error a batch receive could not return alongside the items it did
+/// receive. The next receive call reports it, as the kernel does for a
+/// `recvmmsg` error that follows the first message.
+#[derive(Default)]
+struct DeferredError {
+    set: AtomicBool,
+    err: Mutex<Option<io::Error>>,
+}
+
+impl DeferredError {
+    /// Stores `e` unless an earlier error is still pending.
+    fn put(&self, e: io::Error) {
+        let mut slot = self.err.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.get_or_insert(e);
+        self.set.store(true, Ordering::Release);
+    }
+
+    /// Takes the pending error; one atomic load when there is none.
+    fn take(&self) -> Option<io::Error> {
+        if !self.set.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut slot = self.err.lock().unwrap_or_else(PoisonError::into_inner);
+        self.set.store(false, Ordering::Relaxed);
+        slot.take()
+    }
+}
+
 impl Socket {
+    fn from_owned(fd: OwnedFd) -> Socket {
+        Socket {
+            fd,
+            deferred: DeferredError::default(),
+        }
+    }
+
     fn raw(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
@@ -98,9 +371,7 @@ impl Socket {
             Style::OneToMany => libc::SOCK_SEQPACKET,
         };
         let fd = cvt(unsafe { libc::socket(domain, ty | libc::SOCK_CLOEXEC, sys::IPPROTO_SCTP) })?;
-        let sock = Socket {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
-        };
+        let sock = Socket::from_owned(unsafe { OwnedFd::from_raw_fd(fd) });
         sock.enable_rcvinfo()?;
         Ok(sock)
     }
@@ -161,28 +432,64 @@ impl Socket {
 
     // -- addresses / connection setup --------------------------------------
 
-    pub(crate) fn bind(&self, addr: &SocketAddr) -> io::Result<()> {
-        let mut storage = [0u8; 128];
-        let len = addr::write_sockaddr(addr, &mut storage);
+    /// Calls `bind(2)` or `connect(2)` with `addr`.
+    fn with_addr(
+        &self,
+        addr: &SocketAddr,
+        call: unsafe extern "C" fn(
+            libc::c_int,
+            *const libc::sockaddr,
+            libc::socklen_t,
+        ) -> libc::c_int,
+    ) -> io::Result<()> {
+        let mut name: PackedAddr = [0; addr::SOCKADDR_IN6_LEN];
+        let len = addr::write_sockaddr(addr, &mut name);
         cvt(unsafe {
-            libc::bind(
+            call(
                 self.raw(),
-                storage.as_ptr() as *const libc::sockaddr,
+                name.as_ptr() as *const libc::sockaddr,
                 len as libc::socklen_t,
             )
         })?;
         Ok(())
     }
 
+    /// Calls `getsockname(2)` or `getpeername(2)`.
+    fn query_addr(
+        &self,
+        call: unsafe extern "C" fn(
+            libc::c_int,
+            *mut libc::sockaddr,
+            *mut libc::socklen_t,
+        ) -> libc::c_int,
+        what: &'static str,
+    ) -> io::Result<SocketAddr> {
+        let mut name: NameBuf = [0; NAME_SPACE];
+        let mut len = NAME_SPACE as libc::socklen_t;
+        cvt(unsafe {
+            call(
+                self.raw(),
+                name.as_mut_ptr() as *mut libc::sockaddr,
+                &mut len,
+            )
+        })?;
+        require_addr(&name, len, what)
+    }
+
+    pub(crate) fn bind(&self, addr: &SocketAddr) -> io::Result<()> {
+        self.with_addr(addr, libc::bind)
+    }
+
     fn bindx(&self, addrs: &[SocketAddr], opt: i32) -> io::Result<()> {
         let packed = addr::pack_addr_list(addrs);
+        let len = packed_len(packed.len())?;
         cvt(unsafe {
             libc::setsockopt(
                 self.raw(),
                 sys::SOL_SCTP,
                 opt,
                 packed.as_ptr() as *const libc::c_void,
-                packed.len() as libc::socklen_t,
+                len as libc::socklen_t,
             )
         })?;
         Ok(())
@@ -211,38 +518,25 @@ impl Socket {
     }
 
     fn accept_with_flags(&self, flags: i32) -> io::Result<(Socket, SocketAddr)> {
-        let mut storage = [0u8; 128];
-        let mut len = storage.len() as libc::socklen_t;
+        let mut name: NameBuf = [0; NAME_SPACE];
+        let mut len = NAME_SPACE as libc::socklen_t;
         let fd = cvt(unsafe {
             libc::accept4(
                 self.raw(),
-                storage.as_mut_ptr() as *mut libc::sockaddr,
+                name.as_mut_ptr() as *mut libc::sockaddr,
                 &mut len,
                 flags,
             )
         })?;
-        let sock = Socket {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
-        };
+        let sock = Socket::from_owned(unsafe { OwnedFd::from_raw_fd(fd) });
         // Not all options are inherited across accept; re-enable explicitly.
         sock.enable_rcvinfo()?;
-        let peer = addr::read_sockaddr(&storage[..len as usize])
-            .map(|(a, _)| a)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad peer sockaddr"))?;
+        let peer = require_addr(&name, len, "bad peer sockaddr")?;
         Ok((sock, peer))
     }
 
     pub(crate) fn connect(&self, addr: &SocketAddr) -> io::Result<()> {
-        let mut storage = [0u8; 128];
-        let len = addr::write_sockaddr(addr, &mut storage);
-        cvt(unsafe {
-            libc::connect(
-                self.raw(),
-                storage.as_ptr() as *const libc::sockaddr,
-                len as libc::socklen_t,
-            )
-        })?;
-        Ok(())
+        self.with_addr(addr, libc::connect)
     }
 
     /// `sctp_connectx()` via SCTP_SOCKOPT_CONNECTX3.
@@ -260,7 +554,7 @@ impl Socket {
         let mut packed = addr::pack_addr_list(addrs);
         let mut param = sys::sctp_getaddrs_old {
             assoc_id: 0,
-            addr_num: packed.len() as i32,
+            addr_num: packed_len(packed.len())?,
             addrs: packed.as_mut_ptr(),
         };
         let mut len = size_of::<sys::sctp_getaddrs_old>() as libc::socklen_t;
@@ -294,33 +588,19 @@ impl Socket {
         dest: Option<&SocketAddr>,
         info: &SendInfo,
     ) -> io::Result<usize> {
-        let sndinfo = info.to_sys();
-        let sndinfo_bytes: [u8; size_of::<sys::sctp_sndinfo>()] =
-            unsafe { mem::transmute(sndinfo) };
         let mut control = CmsgBuf([0u8; SND_CMSG_SPACE]);
-        let clen = cmsg::write(
-            &mut control.0,
-            sys::IPPROTO_SCTP,
-            sys::SCTP_CMSG_SNDINFO,
-            &sndinfo_bytes,
-        );
+        let clen = write_sndinfo(&mut control, info);
 
-        let mut name = [0u8; 128];
-        let (name_ptr, name_len) = match dest {
-            Some(a) => {
-                let n = addr::write_sockaddr(a, &mut name);
-                (name.as_mut_ptr() as *mut libc::c_void, n as libc::socklen_t)
-            }
-            None => (std::ptr::null_mut(), 0),
-        };
-
+        let mut name: PackedAddr = [0; addr::SOCKADDR_IN6_LEN];
         let mut iov = libc::iovec {
             iov_base: buf.as_ptr() as *mut libc::c_void,
             iov_len: buf.len(),
         };
         let mut msg: libc::msghdr = unsafe { mem::zeroed() };
-        msg.msg_name = name_ptr;
-        msg.msg_namelen = name_len;
+        if let Some(a) = dest {
+            msg.msg_namelen = addr::write_sockaddr(a, &mut name) as libc::socklen_t;
+            msg.msg_name = name.as_mut_ptr() as *mut libc::c_void;
+        }
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = control.0.as_mut_ptr() as *mut libc::c_void;
@@ -330,13 +610,57 @@ impl Socket {
         cvt_size(unsafe { libc::sendmsg(self.raw(), &msg, libc::MSG_NOSIGNAL) })
     }
 
+    /// Sends up to `MAX_MMSG` messages with one `sendmmsg(2)`, returning
+    /// how many the kernel accepted (a prefix of `msgs`). Payloads are
+    /// passed to the kernel in place.
+    pub(crate) fn send_mmsg(&self, msgs: &[SendMsg<'_>]) -> io::Result<usize> {
+        let msgs = &msgs[..msgs.len().min(MAX_MMSG)];
+        if msgs.is_empty() {
+            return Ok(0);
+        }
+        with_scratch(&SEND_SCRATCH, |MmsgScratch { slots, hdrs }| {
+            if slots.len() < msgs.len() {
+                slots.resize_with(msgs.len(), SendSlot::zeroed);
+            }
+            for (slot, msg) in slots.iter_mut().zip(msgs) {
+                slot.fill(msg);
+            }
+            build_hdrs(slots, hdrs, msgs.len(), |slot, hdr| unsafe {
+                if (*slot).namelen > 0 {
+                    hdr.msg_name = (&raw mut (*slot).name).cast();
+                    hdr.msg_namelen = (*slot).namelen as libc::socklen_t;
+                }
+                hdr.msg_iov = &raw mut (*slot).iov;
+                hdr.msg_iovlen = 1;
+                hdr.msg_control = (&raw mut (*slot).control).cast();
+                hdr.msg_controllen = (*slot).controllen as _;
+            });
+
+            // MSG_NOSIGNAL: report EPIPE instead of raising SIGPIPE.
+            let sent = cvt(unsafe {
+                libc::sendmmsg(
+                    self.raw(),
+                    hdrs.as_mut_ptr(),
+                    hdrs.len() as libc::c_uint,
+                    libc::MSG_NOSIGNAL as _,
+                )
+            })?;
+            Ok(sent as usize)
+        })
+    }
+
     pub(crate) fn recv_msg(
         &self,
         buf: &mut [u8],
         want_from: bool,
     ) -> io::Result<(RecvMsg, Option<SocketAddr>)> {
-        let mut name = [0u8; 128];
-        let mut control = CmsgBuf([0u8; RCV_CMSG_SPACE]);
+        if let Some(e) = self.deferred.take() {
+            return Err(e);
+        }
+        // Left uninitialized: only the prefix the kernel reports writing
+        // is read back.
+        let mut name = MaybeUninit::<NameBuf>::uninit();
+        let mut control = MaybeUninit::<CmsgBuf<RCV_CMSG_SPACE>>::uninit();
 
         let mut iov = libc::iovec {
             iov_base: buf.as_mut_ptr() as *mut libc::c_void,
@@ -344,78 +668,249 @@ impl Socket {
         };
         let mut msg: libc::msghdr = unsafe { mem::zeroed() };
         if want_from {
-            msg.msg_name = name.as_mut_ptr() as *mut libc::c_void;
-            msg.msg_namelen = name.len() as libc::socklen_t;
+            msg.msg_name = name.as_mut_ptr().cast();
+            msg.msg_namelen = NAME_SPACE as libc::socklen_t;
         }
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = control.0.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_control = control.as_mut_ptr().cast();
         msg.msg_controllen = RCV_CMSG_SPACE as _;
 
         let n = cvt_size(unsafe { libc::recvmsg(self.raw(), &mut msg, 0) })?;
-        let flags = msg.msg_flags;
-        let eor = flags & sys::MSG_EOR != 0;
+        // SAFETY: the kernel wrote `msg_namelen` (zero unless requested)
+        // and `msg_controllen` bytes, which these clamp to the buffers.
+        let name = unsafe { kernel_written(&name, msg.msg_namelen as usize) };
+        let from = read_from(name, msg.msg_namelen);
 
-        let from = if want_from && msg.msg_namelen > 0 {
-            addr::read_sockaddr(&name[..msg.msg_namelen as usize]).map(|(a, _)| a)
-        } else {
-            None
-        };
-
-        if flags & sys::MSG_NOTIFICATION != 0 {
-            if !eor {
-                // The notification did not fit the caller's buffer.
-                // Reassemble the rest here: simply erroring out would leave
-                // the remainder queued in the kernel, and the next receive
-                // would misparse notification *tail bytes* (which a peer can
-                // influence, e.g. via a large ERROR chunk) as a fresh
-                // notification, permanently desynchronizing the stream.
-                let assembled = self.reassemble_notification(&buf[..n])?;
-                let parsed = notification::parse(&assembled)?;
-                return Ok((RecvMsg::Notification(parsed), from));
-            }
-            let parsed = notification::parse(&buf[..n])?;
-            return Ok((RecvMsg::Notification(parsed), from));
+        if is_notification(&msg) {
+            let note = self.complete_notification(&buf[..n], is_eor(&msg))?;
+            return Ok((RecvMsg::Notification(note), from));
         }
-
-        let mut info = None;
-        let controllen = msg.msg_controllen as usize;
-        for (level, ty, data) in cmsg::iter(&control.0[..controllen]) {
-            if level == sys::IPPROTO_SCTP
-                && ty == sys::SCTP_CMSG_RCVINFO
-                && data.len() >= size_of::<sys::sctp_rcvinfo>()
-            {
-                let raw: sys::sctp_rcvinfo =
-                    unsafe { std::ptr::read_unaligned(data.as_ptr() as *const sys::sctp_rcvinfo) };
-                info = Some(RcvInfo::from_sys(&raw));
-            }
-        }
-
-        Ok((RecvMsg::Data { len: n, info, eor }, from))
+        let control = unsafe { kernel_written(&control, controllen(&msg)) };
+        Ok((
+            RecvMsg::Data {
+                len: n,
+                info: read_rcvinfo(control),
+                eor: is_eor(&msg),
+            },
+            from,
+        ))
     }
 
-    /// Reads the remaining fragments of a partially delivered notification.
+    /// Receives up to `MAX_MMSG` messages or notifications with one
+    /// `recvmmsg(2)` into `bufs`, replacing the contents of `out`. Payloads
+    /// land in `bufs` directly and are not copied afterwards.
+    ///
+    /// `MSG_WAITFORONE` makes the call wait (subject to blocking mode and
+    /// `SO_RCVTIMEO`) only for the first message and return whatever else
+    /// is already queued.
+    pub(crate) fn recv_mmsg<B: AsMut<[u8]>>(
+        &self,
+        bufs: &mut [B],
+        out: &mut Vec<RecvEntry>,
+    ) -> io::Result<usize> {
+        out.clear();
+        let n = bufs.len().min(MAX_MMSG);
+        if n == 0 {
+            return Ok(0);
+        }
+        if let Some(e) = self.deferred.take() {
+            return Err(e);
+        }
+        with_scratch(&RECV_SCRATCH, |MmsgScratch { slots, hdrs }| {
+            if slots.len() < n {
+                slots.resize_with(n, RecvSlot::zeroed);
+            }
+            // Each buffer is borrowed once; the slot keeps its pointer and
+            // the length handed to the kernel, whatever the caller's AsMut
+            // does.
+            for (slot, buf) in slots.iter_mut().zip(&mut bufs[..n]) {
+                let buf = buf.as_mut();
+                slot.iov = libc::iovec {
+                    iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+                    iov_len: buf.len(),
+                };
+            }
+            build_hdrs(slots, hdrs, n, |slot, hdr| unsafe {
+                hdr.msg_name = (&raw mut (*slot).name).cast();
+                hdr.msg_namelen = NAME_SPACE as libc::socklen_t;
+                hdr.msg_iov = &raw mut (*slot).iov;
+                hdr.msg_iovlen = 1;
+                hdr.msg_control = (&raw mut (*slot).control).cast();
+                hdr.msg_controllen = RCV_CMSG_SPACE as _;
+            });
+
+            let got = cvt(unsafe {
+                libc::recvmmsg(
+                    self.raw(),
+                    hdrs.as_mut_ptr(),
+                    n as libc::c_uint,
+                    libc::MSG_WAITFORONE as _,
+                    std::ptr::null_mut(),
+                )
+            })? as usize;
+            self.collect_batch(&slots[..n], &hdrs[..got.min(n)], out)
+        })
+    }
+
+    /// Turns the entries `recvmmsg` filled into `out`.
+    ///
+    /// A notification that fails to reassemble or parse is skipped. Its
+    /// error is returned now if nothing else was received, and otherwise
+    /// deferred to the next receive, so the items around it are kept.
+    fn collect_batch(
+        &self,
+        slots: &[RecvSlot],
+        hdrs: &[libc::mmsghdr],
+        out: &mut Vec<RecvEntry>,
+    ) -> io::Result<usize> {
+        let got = hdrs.len();
+        // SAFETY: the caller's buffers stay exclusively borrowed by
+        // `recv_mmsg` and are not touched until it returns.
+        let data = |i: usize| unsafe { slots[i].data(hdrs[i].msg_len as usize) };
+
+        let mut first_err = None;
+        let mut i = 0;
+        while i < got {
+            let hdr = &hdrs[i].msg_hdr;
+            let from = read_from(&slots[i].name, hdr.msg_namelen);
+
+            if is_notification(hdr) {
+                let start = i;
+                let parsed = if is_eor(hdr) {
+                    notification::parse(data(i))
+                } else {
+                    // The kernel keeps reading the rest of a truncated
+                    // message into the following slots; join them.
+                    let mut assembled = data(i).to_vec();
+                    let mut complete = false;
+                    while i + 1 < got && is_notification(&hdrs[i + 1].msg_hdr) {
+                        i += 1;
+                        assembled.extend_from_slice(data(i));
+                        if is_eor(&hdrs[i].msg_hdr) {
+                            complete = true;
+                            break;
+                        }
+                    }
+                    if complete {
+                        notification::parse(&assembled)
+                    } else if i + 1 == got {
+                        // The batch ran out of slots; the remainder is at
+                        // the head of the receive queue.
+                        self.reassemble_notification(assembled)
+                            .and_then(|a| notification::parse(&a))
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "sctp notification reassembly desynchronized",
+                        ))
+                    }
+                };
+                match parsed {
+                    Ok(note) => out.push(RecvEntry {
+                        buf_index: start,
+                        msg: RecvMsg::Notification(note),
+                        from,
+                    }),
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+                i += 1;
+                continue;
+            }
+
+            let len = data(i).len();
+            let info = read_rcvinfo(&slots[i].control.0[..controllen(hdr)]);
+            // An empty buffer reads zero bytes of a real message (which the
+            // kernel then re-reads into the next slot), so only a non-empty
+            // one can tell EOF apart.
+            let eof = len == 0 && info.is_none() && slots[i].iov.iov_len > 0;
+            out.push(RecvEntry {
+                buf_index: i,
+                msg: RecvMsg::Data {
+                    len,
+                    info,
+                    eor: is_eor(hdr),
+                },
+                from,
+            });
+            if eof {
+                // After EOF every further slot repeats it.
+                break;
+            }
+            i += 1;
+        }
+
+        match first_err {
+            Some(e) if out.is_empty() => Err(e),
+            Some(e) => {
+                // A deferred WouldBlock would read as "no data" to the async
+                // retry loop and lose the readiness edge; report the loss.
+                let e = if e.kind() == io::ErrorKind::WouldBlock {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "sctp notification remainder missing",
+                    )
+                } else {
+                    e
+                };
+                self.deferred.put(e);
+                Ok(out.len())
+            }
+            None => Ok(out.len()),
+        }
+    }
+
+    /// Parses a notification of which `head` was received. Unless that read
+    /// ended the message (`eor`), the rest is read from the socket first.
+    ///
+    /// Simply erroring out on a truncated notification would leave the
+    /// remainder queued in the kernel, and the next receive would misparse
+    /// its tail bytes (which a peer can influence, e.g. via a large ERROR
+    /// chunk) as a fresh notification, permanently desynchronizing the
+    /// stream.
+    fn complete_notification(&self, head: &[u8], eor: bool) -> io::Result<Notification> {
+        if eor {
+            notification::parse(head)
+        } else {
+            notification::parse(&self.reassemble_notification(head.to_vec())?)
+        }
+    }
+
+    /// Appends the remaining fragments of a partially delivered
+    /// notification to `out`, receiving straight into its spare capacity.
     ///
     /// The kernel keeps the rest of a partially consumed message at the head
     /// of the receive queue, readable immediately — so this loop cannot
     /// block (or return `WouldBlock` on a non-blocking socket) before
     /// reaching `MSG_EOR`. Growth is capped; an absurdly large notification
     /// is drained and reported as an error instead of buffered.
-    fn reassemble_notification(&self, first: &[u8]) -> io::Result<Vec<u8>> {
+    fn reassemble_notification(&self, mut out: Vec<u8>) -> io::Result<Vec<u8>> {
         const MAX_NOTIFICATION: usize = 1 << 20;
-        let mut out = first.to_vec();
+        const CHUNK: usize = 4096;
         let mut oversized = false;
-        let mut scratch = [0u8; 4096];
+        let mut discard = MaybeUninit::<[u8; CHUNK]>::uninit();
         loop {
+            let keep = !oversized && out.len() < MAX_NOTIFICATION;
+            let (ptr, cap) = if keep {
+                let room = MAX_NOTIFICATION - out.len();
+                out.reserve(CHUNK.min(room));
+                let spare = out.spare_capacity_mut();
+                let cap = spare.len().min(room);
+                (spare.as_mut_ptr().cast::<libc::c_void>(), cap)
+            } else {
+                (discard.as_mut_ptr().cast::<libc::c_void>(), CHUNK)
+            };
             let mut iov = libc::iovec {
-                iov_base: scratch.as_mut_ptr() as *mut libc::c_void,
-                iov_len: scratch.len(),
+                iov_base: ptr,
+                iov_len: cap,
             };
             let mut msg: libc::msghdr = unsafe { mem::zeroed() };
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
             let n = cvt_size(unsafe { libc::recvmsg(self.raw(), &mut msg, 0) })?;
-            if msg.msg_flags & sys::MSG_NOTIFICATION == 0 {
+            if !is_notification(&msg) {
                 // Should be impossible; refuse to mix user data into a
                 // notification rather than corrupt both streams.
                 return Err(io::Error::new(
@@ -423,12 +918,13 @@ impl Socket {
                     "sctp notification reassembly desynchronized",
                 ));
             }
-            if out.len() + n > MAX_NOTIFICATION {
+            if keep {
+                // SAFETY: the kernel initialized `n <= cap` spare bytes.
+                unsafe { out.set_len(out.len() + n.min(cap)) };
+            } else if n > 0 {
                 oversized = true;
-            } else {
-                out.extend_from_slice(&scratch[..n]);
             }
-            if msg.msg_flags & sys::MSG_EOR != 0 {
+            if is_eor(&msg) {
                 return if oversized {
                     Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -782,33 +1278,11 @@ impl Socket {
     // -- address queries -----------------------------------------------------
 
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
-        let mut storage = [0u8; 128];
-        let mut len = storage.len() as libc::socklen_t;
-        cvt(unsafe {
-            libc::getsockname(
-                self.raw(),
-                storage.as_mut_ptr() as *mut libc::sockaddr,
-                &mut len,
-            )
-        })?;
-        addr::read_sockaddr(&storage[..len as usize])
-            .map(|(a, _)| a)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad local sockaddr"))
+        self.query_addr(libc::getsockname, "bad local sockaddr")
     }
 
     pub(crate) fn peer_addr(&self) -> io::Result<SocketAddr> {
-        let mut storage = [0u8; 128];
-        let mut len = storage.len() as libc::socklen_t;
-        cvt(unsafe {
-            libc::getpeername(
-                self.raw(),
-                storage.as_mut_ptr() as *mut libc::sockaddr,
-                &mut len,
-            )
-        })?;
-        addr::read_sockaddr(&storage[..len as usize])
-            .map(|(a, _)| a)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad peer sockaddr"))
+        self.query_addr(libc::getpeername, "bad peer sockaddr")
     }
 
     fn getaddrs(&self, assoc_id: AssocId, opt: i32) -> io::Result<Vec<SocketAddr>> {
@@ -883,9 +1357,7 @@ impl Socket {
             sys::SCTP_SOCKOPT_PEELOFF_FLAGS,
             &mut flags_arg,
         )?;
-        let sock = Socket {
-            fd: unsafe { OwnedFd::from_raw_fd(flags_arg.p_arg.sd) },
-        };
+        let sock = Socket::from_owned(unsafe { OwnedFd::from_raw_fd(flags_arg.p_arg.sd) });
         sock.enable_rcvinfo()?;
         Ok(sock)
     }
@@ -921,9 +1393,7 @@ impl IntoRawFd for Socket {
 
 impl FromRawFd for Socket {
     unsafe fn from_raw_fd(fd: RawFd) -> Socket {
-        Socket {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
-        }
+        Socket::from_owned(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 }
 
@@ -938,6 +1408,7 @@ impl std::fmt::Debug for Socket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Ppid;
 
     #[test]
     fn connectx_in_progress_depends_on_blocking_mode() {
@@ -958,6 +1429,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn length_conversions_refuse_overflow() {
+        assert_eq!(checked_buffer_size(4096).unwrap(), 4096);
+        let err = checked_buffer_size(i32::MAX as usize + 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(packed_len(28).unwrap(), 28);
+        let err = packed_len(i32::MAX as usize + 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn address_decoding_clamps_and_rejects_empty() {
+        let addr: SocketAddr = "192.0.2.7:3868".parse().unwrap();
+        let mut name: NameBuf = [0; NAME_SPACE];
+        let len = addr::write_sockaddr(&addr, &mut name) as libc::socklen_t;
+        assert_eq!(read_from(&name, len), Some(addr));
+        // A length beyond the buffer (as a foreign kernel could report)
+        // is clamped instead of indexing out of bounds.
+        assert_eq!(read_from(&name[..len as usize], 4096), Some(addr));
+        assert_eq!(read_from(&name, 0), None);
+        let err = require_addr(&name, 0, "missing").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "missing");
+    }
+
+    #[test]
+    fn rcvinfo_found_among_other_cmsgs() {
+        // Field by field, so the struct's padding stays zeroed bytes.
+        let mut bytes = [0u8; size_of::<sys::sctp_rcvinfo>()];
+        let raw = bytes.as_mut_ptr() as *mut sys::sctp_rcvinfo;
+        unsafe {
+            (&raw mut (*raw).rcv_sid).write_unaligned(5);
+            (&raw mut (*raw).rcv_ssn).write_unaligned(9);
+            (&raw mut (*raw).rcv_ppid).write_unaligned(Ppid::M3UA.to_wire());
+            (&raw mut (*raw).rcv_assoc_id).write_unaligned(42);
+        }
+        let mut control = CmsgBuf([0u8; RCV_CMSG_SPACE]);
+        let a = cmsg::write(
+            &mut control.0,
+            sys::IPPROTO_SCTP,
+            sys::SCTP_CMSG_SNDINFO,
+            &[0; 8],
+        );
+        let b = cmsg::write(
+            &mut control.0[a..],
+            sys::IPPROTO_SCTP,
+            sys::SCTP_CMSG_RCVINFO,
+            &bytes,
+        );
+        let info = read_rcvinfo(&control.0[..a + b]).expect("rcvinfo present");
+        assert_eq!((info.sid, info.ssn, info.ppid), (5, 9, Ppid::M3UA));
+        assert_eq!(info.assoc_id, AssocId(42));
+        // A truncated payload is ignored rather than read past its end.
+        let cut = a + cmsg::cmsg_len(bytes.len()) - 1;
+        assert!(read_rcvinfo(&control.0[..cut]).is_none());
+        assert!(read_rcvinfo(&[]).is_none());
+    }
+
     /// Creates a socket, or returns `None` (skipping the test) only when the
     /// kernel genuinely lacks SCTP; any other failure is a real error.
     fn socket_or_skip(style: Style) -> Option<Socket> {
@@ -976,6 +1505,141 @@ mod tests {
             }
             Err(e) => panic!("socket creation failed unexpectedly: {e}"),
         }
+    }
+
+    /// A connected one-to-one pair `(client, server)`, or `None` without
+    /// kernel SCTP.
+    fn pair_or_skip() -> Option<(Socket, Socket)> {
+        let listener = socket_or_skip(Style::OneToOne)?;
+        listener.bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        listener.listen(1).unwrap();
+        let client = Socket::new(Family::Ipv4, Style::OneToOne).unwrap();
+        client.connectx(&[listener.local_addr().unwrap()]).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server
+            .set_recv_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        Some((client, server))
+    }
+
+    /// Without SCTP_RCVINFO (as on an adopted fd), a zero-length read into
+    /// an empty buffer looks like EOF; it must not end the batch, since the
+    /// kernel re-reads that message into the next buffer.
+    #[test]
+    fn batch_empty_buffer_is_not_eof() {
+        let Some((client, server)) = pair_or_skip() else {
+            return;
+        };
+        server
+            .setsockopt(sys::SOL_SCTP, sys::SCTP_RECVRCVINFO, &0i32)
+            .unwrap();
+        client
+            .send_msg(b"hello", None, &SendInfo::default())
+            .unwrap();
+
+        let mut bufs = [Vec::new(), vec![0u8; 64]];
+        let mut out = Vec::new();
+        server.recv_mmsg(&mut bufs, &mut out).unwrap();
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(matches!(
+            out[0].msg,
+            RecvMsg::Data {
+                len: 0,
+                info: None,
+                eor: false
+            }
+        ));
+        assert_eq!(out[1].buf_index, 1);
+        let RecvMsg::Data { len, eor, .. } = out[1].msg else {
+            panic!("expected data: {:?}", out[1]);
+        };
+        assert!(eor);
+        assert_eq!(&bufs[1][..len], b"hello");
+    }
+
+    /// A reused send slot carries nothing over from its previous message.
+    #[test]
+    fn send_slot_refill_clears_address() {
+        let addr: SocketAddr = "192.0.2.1:2905".parse().unwrap();
+        let mut slot = SendSlot::zeroed();
+        slot.fill(&SendMsg::to(b"first", addr, SendInfo::default()));
+        assert_eq!(slot.namelen, addr::SOCKADDR_IN_LEN);
+        slot.fill(&SendMsg::new(b"x", SendInfo::default()));
+        assert_eq!(slot.namelen, 0);
+        assert_eq!(slot.iov.iov_len, 1);
+        assert_eq!(slot.controllen, SND_CMSG_SPACE);
+    }
+
+    /// The per-thread batch scratch is reused across calls of different
+    /// sizes and with different buffers without leaking stale state.
+    #[test]
+    fn batch_scratch_reuse_across_sizes() {
+        let Some((client, server)) = pair_or_skip() else {
+            return;
+        };
+        let info = SendInfo::default();
+        let msgs = [
+            SendMsg::new(b"a", info),
+            SendMsg::new(b"bb", info),
+            SendMsg::new(b"ccc", info),
+        ];
+        let mut sent = 0;
+        while sent < msgs.len() {
+            sent += client.send_mmsg(&msgs[sent..]).unwrap();
+        }
+        assert_eq!(client.send_mmsg(&msgs[..1]).unwrap(), 1);
+
+        let mut out = Vec::new();
+        let mut got = Vec::new();
+        let mut large = vec![vec![0u8; 16]; 8];
+        while got.len() < 3 {
+            server.recv_mmsg(&mut large, &mut out).unwrap();
+            for e in &out {
+                let RecvMsg::Data { len, .. } = e.msg else {
+                    panic!("unexpected {e:?}");
+                };
+                got.push(large[e.buf_index][..len].to_vec());
+            }
+        }
+        drop(large);
+        let mut small = [[0u8; 4]];
+        if got.len() == 3 {
+            assert_eq!(server.recv_mmsg(&mut small, &mut out).unwrap(), 1);
+            let RecvMsg::Data { len, .. } = out[0].msg else {
+                panic!("unexpected {:?}", out[0]);
+            };
+            got.push(small[0][..len].to_vec());
+        }
+        assert_eq!(got, [&b"a"[..], b"bb", b"ccc", b"a"]);
+    }
+
+    /// An error a batch had to defer is reported by the next receive of
+    /// either kind, once, and receiving then resumes.
+    #[test]
+    fn deferred_error_is_reported_once() {
+        let Some((client, server)) = pair_or_skip() else {
+            return;
+        };
+        client
+            .send_msg(b"after", None, &SendInfo::default())
+            .unwrap();
+
+        server.deferred.put(io::Error::other("first"));
+        server.deferred.put(io::Error::other("second"));
+        let mut bufs = [vec![0u8; 64]];
+        let mut out = Vec::new();
+        let err = server.recv_mmsg(&mut bufs, &mut out).unwrap_err();
+        assert_eq!(err.to_string(), "first");
+        // An empty batch neither receives nor consumes a deferred error.
+        server.deferred.put(io::Error::other("third"));
+        let mut none: [Vec<u8>; 0] = [];
+        assert_eq!(server.recv_mmsg(&mut none, &mut out).unwrap(), 0);
+        let mut buf = [0u8; 64];
+        let err = server.recv_msg(&mut buf, false).unwrap_err();
+        assert_eq!(err.to_string(), "third");
+
+        let (msg, _) = server.recv_msg(&mut buf, false).unwrap();
+        assert!(matches!(msg, RecvMsg::Data { len: 5, .. }));
     }
 
     #[test]

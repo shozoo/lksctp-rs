@@ -15,10 +15,10 @@ use std::net::{Shutdown, SocketAddr};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{diameter, localhost, m3ua, recv_data_blocking, sctp_available};
+use common::{diameter, localhost, m3ua, recv_data_blocking, sctp_available, sctp_ipv6_available};
 use lksctp::{
     AssocChangeState, AssocId, AssocInfo, AssocState, EventType, Family, InitParams, Notification,
-    Ppid, RecvMsg, RtoInfo, SackInfo, SctpSocket, SendInfo, Style,
+    Ppid, RecvEntry, RecvMsg, RtoInfo, SackInfo, SctpSocket, SendInfo, SendMsg, Style,
 };
 
 #[test]
@@ -888,4 +888,446 @@ fn multihomed_two_paths() {
     let mut buf = vec![0u8; 4096];
     let (len, _) = recv_data_blocking(&server, &mut buf);
     assert_eq!(&buf[..len], m3ua::ASPUP);
+}
+
+/// A connected one-to-one pair with `streams` streams in each direction;
+/// returns `(client, server)`.
+fn connected_pair(streams: u16) -> (SctpSocket, SctpSocket) {
+    let params = InitParams {
+        num_ostreams: streams,
+        max_instreams: streams,
+        ..Default::default()
+    };
+    let listener = SctpSocket::new(Family::Ipv4, Style::OneToOne).unwrap();
+    listener.set_init_params(&params).unwrap();
+    listener.bind(&localhost(0)).unwrap();
+    listener.listen(8).unwrap();
+    let client = guarded(SctpSocket::new(Family::Ipv4, Style::OneToOne).unwrap());
+    client.set_init_params(&params).unwrap();
+    client.connectx(&[listener.local_addr().unwrap()]).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    (client, guarded(server))
+}
+
+/// `send_mmsg` delivers each message with its own `SendInfo`, and
+/// `recv_mmsg` returns them in order with their metadata and buffer index.
+#[test]
+fn batch_send_and_receive() {
+    if !sctp_available() {
+        return;
+    }
+    let (client, server) = connected_pair(8);
+
+    let payloads: Vec<Vec<u8>> = (0..20u8).map(|i| vec![i; 100 + i as usize]).collect();
+    let msgs: Vec<SendMsg<'_>> = payloads
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            SendMsg::new(
+                p,
+                SendInfo {
+                    sid: (i % 8) as u16,
+                    ppid: Ppid(1000 + i as u32),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let mut sent = 0;
+    while sent < msgs.len() {
+        let n = client.send_mmsg(&msgs[sent..]).unwrap();
+        assert!(n > 0);
+        sent += n;
+    }
+    assert_eq!(client.send_mmsg(&[]).unwrap(), 0);
+
+    let mut bufs = vec![vec![0u8; 4096]; 6];
+    let mut entries: Vec<RecvEntry> = Vec::new();
+    let mut received = Vec::new();
+    while received.len() < payloads.len() {
+        let n = server.recv_mmsg(&mut bufs, &mut entries).unwrap();
+        assert!(n >= 1 && n <= bufs.len());
+        assert_eq!(n, entries.len());
+        let mut last_index = None;
+        for entry in &entries {
+            assert!(last_index.is_none_or(|l| entry.buf_index > l));
+            last_index = Some(entry.buf_index);
+            assert!(entry.from.is_some());
+            match &entry.msg {
+                RecvMsg::Data { len, info, eor } => {
+                    assert!(*eor);
+                    let info = info.expect("rcvinfo enabled by default");
+                    received.push((bufs[entry.buf_index][..*len].to_vec(), info));
+                }
+                RecvMsg::Notification(n) => panic!("unexpected notification {n:?}"),
+            }
+        }
+    }
+
+    // Per-stream order is guaranteed; check each stream's subsequence.
+    for sid in 0..8u16 {
+        let expected: Vec<usize> = (0..payloads.len())
+            .filter(|i| i % 8 == sid as usize)
+            .collect();
+        let got: Vec<&(Vec<u8>, lksctp::RcvInfo)> = received
+            .iter()
+            .filter(|(_, info)| info.sid == sid)
+            .collect();
+        assert_eq!(got.len(), expected.len());
+        for (i, (data, info)) in expected.iter().zip(got) {
+            assert_eq!(data, &payloads[*i]);
+            assert_eq!(info.ppid, Ppid(1000 + *i as u32));
+        }
+    }
+
+    // An empty buffer list receives nothing and does not block.
+    let mut none: [Vec<u8>; 0] = [];
+    assert_eq!(server.recv_mmsg(&mut none, &mut entries).unwrap(), 0);
+    assert!(entries.is_empty());
+}
+
+/// What [`drain_split`] observed.
+struct SplitOutcome {
+    data: Vec<u8>,
+    saw_shutdown: bool,
+    /// Some entry skipped buffer indices (a notification joined in-batch).
+    saw_merged: bool,
+}
+
+/// Sends a 20-byte message and shuts the client down, then batch-receives
+/// everything on the server with 8-byte buffers: the message spans three
+/// buffers, and the shutdown (12 bytes) and association-change (20 bytes)
+/// notifications span several each. With `settle`, waits for the whole
+/// sequence to be queued before the first receive.
+fn drain_split<const N: usize>(settle: bool) -> Option<SplitOutcome> {
+    if !sctp_available() {
+        return None;
+    }
+    let (client, server) = connected_pair(1);
+    server
+        .subscribe_events(&[EventType::Shutdown, EventType::AssocChange])
+        .unwrap();
+    let payload: Vec<u8> = (0..20u8).collect();
+    client.send_msg(&payload, &SendInfo::default()).unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    if settle {
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    let mut bufs = [[0u8; 8]; N];
+    let mut entries = Vec::new();
+    let mut out = SplitOutcome {
+        data: Vec::new(),
+        saw_shutdown: false,
+        saw_merged: false,
+    };
+    'outer: loop {
+        server.recv_mmsg(&mut bufs, &mut entries).unwrap();
+        for (k, entry) in entries.iter().enumerate() {
+            if let Some(next) = entries.get(k + 1) {
+                // Only a reassembled notification spans several buffers.
+                if next.buf_index > entry.buf_index + 1 {
+                    assert!(matches!(entry.msg, RecvMsg::Notification(_)));
+                    out.saw_merged = true;
+                }
+            }
+            match &entry.msg {
+                RecvMsg::Data {
+                    len: 0, info: None, ..
+                } => {
+                    assert_eq!(k + 1, entries.len(), "EOF must end the batch");
+                    break 'outer;
+                }
+                RecvMsg::Data { len, eor, .. } => {
+                    out.data.extend_from_slice(&bufs[entry.buf_index][..*len]);
+                    assert_eq!(*eor, out.data.len() == payload.len());
+                }
+                RecvMsg::Notification(Notification::Shutdown(_)) => out.saw_shutdown = true,
+                RecvMsg::Notification(Notification::AssocChange(ac))
+                    if ac.state == AssocChangeState::ShutdownComplete =>
+                {
+                    break 'outer;
+                }
+                RecvMsg::Notification(_) => {}
+            }
+        }
+    }
+    assert_eq!(out.data, payload);
+    assert!(
+        out.saw_shutdown,
+        "shutdown notification must survive reassembly"
+    );
+    Some(out)
+}
+
+/// With everything queued, a notification larger than one buffer is joined
+/// from the following buffers of the same batch, a data message larger
+/// than its buffer continues in the next one, and EOF ends the batch.
+#[test]
+fn batch_receive_joins_split_notification_in_batch() {
+    if let Some(out) = drain_split::<16>(true) {
+        assert!(out.saw_merged, "the shutdown event must span two buffers");
+    }
+}
+
+/// With a single buffer per batch, a split notification is completed from
+/// the socket after the batch ends.
+#[test]
+fn batch_receive_completes_split_notification_after_batch() {
+    if let Some(out) = drain_split::<1>(false) {
+        assert!(!out.saw_merged);
+    }
+}
+
+/// On one-to-many sockets each batched message can carry its own peer
+/// address, and received entries report the sender and association.
+#[test]
+fn batch_one_to_many_addresses() {
+    if !sctp_available() {
+        return;
+    }
+    let server = guarded(SctpSocket::new(Family::Ipv4, Style::OneToMany).unwrap());
+    server.bind(&localhost(0)).unwrap();
+    server.listen(8).unwrap();
+    let server_addr = server.local_addr().unwrap();
+
+    let clients: Vec<SctpSocket> = (0..3)
+        .map(|_| guarded(SctpSocket::new(Family::Ipv4, Style::OneToMany).unwrap()))
+        .collect();
+    for (i, c) in clients.iter().enumerate() {
+        let body = [i as u8; 4];
+        let info = SendInfo {
+            ppid: Ppid(i as u32),
+            ..Default::default()
+        };
+        let msgs = [
+            SendMsg::to(&body, server_addr, info),
+            SendMsg::to(&body, server_addr, info),
+        ];
+        assert_eq!(msgs[0].addr(), Some(server_addr));
+        let mut sent = 0;
+        while sent < msgs.len() {
+            sent += c.send_mmsg(&msgs[sent..]).unwrap();
+        }
+    }
+
+    let client_ports: Vec<u16> = clients
+        .iter()
+        .map(|c| c.local_addr().unwrap().port())
+        .collect();
+    let mut bufs = vec![vec![0u8; 1024]; 8];
+    let mut entries = Vec::new();
+    let mut per_client = [0usize; 3];
+    let mut assoc_of = [None; 3];
+    while per_client.iter().sum::<usize>() < 6 {
+        server.recv_mmsg(&mut bufs, &mut entries).unwrap();
+        for entry in &entries {
+            let RecvMsg::Data { len, info, .. } = &entry.msg else {
+                continue;
+            };
+            let info = info.unwrap();
+            let i = info.ppid.0 as usize;
+            assert_eq!(&bufs[entry.buf_index][..*len], &[i as u8; 4]);
+            let from = entry.from.expect("one-to-many reports the sender");
+            assert_eq!(from.port(), client_ports[i]);
+            assert_eq!(*assoc_of[i].get_or_insert(info.assoc_id), info.assoc_id);
+            per_client[i] += 1;
+        }
+    }
+    assert_eq!(per_client, [2, 2, 2]);
+    let ids: std::collections::HashSet<_> = assoc_of.iter().map(|a| a.unwrap()).collect();
+    assert_eq!(ids.len(), 3);
+}
+
+/// With nothing queued, a batch receive honors the receive timeout like
+/// `recv_msg`, and a non-blocking batch send/receive on an empty queue
+/// reports `WouldBlock`.
+#[test]
+fn batch_receive_timeout_and_nonblocking() {
+    if !sctp_available() {
+        return;
+    }
+    let (client, server) = connected_pair(1);
+    server
+        .set_recv_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut bufs = vec![vec![0u8; 64]; 4];
+    let mut entries = Vec::new();
+    let start = Instant::now();
+    let err = server.recv_mmsg(&mut bufs, &mut entries).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(start.elapsed() >= Duration::from_millis(90));
+
+    server.set_nonblocking(true).unwrap();
+    let err = server.recv_mmsg(&mut bufs, &mut entries).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+    // Fill the client's send buffer: a non-blocking batch send stops early.
+    client.set_nonblocking(true).unwrap();
+    client.set_send_buffer_size(4096).unwrap();
+    let big = vec![0u8; 1024];
+    let msgs = vec![SendMsg::new(&big, SendInfo::default()); 256];
+    let mut total = 0;
+    loop {
+        match client.send_mmsg(&msgs) {
+            Ok(n) => {
+                assert!(n > 0);
+                total += n;
+                if n < msgs.len() {
+                    break;
+                }
+            }
+            Err(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
+                break;
+            }
+        }
+        assert!(total < 100_000, "send buffer never filled");
+    }
+}
+
+/// Receives `count` data messages with `recv_mmsg`, returning
+/// `(payload, from)` pairs in arrival order.
+fn recv_batch_data(sock: &SctpSocket, count: usize) -> Vec<(Vec<u8>, Option<SocketAddr>)> {
+    let mut bufs = vec![vec![0u8; 256]; 16];
+    let mut entries = Vec::new();
+    let mut got = Vec::new();
+    while got.len() < count {
+        sock.recv_mmsg(&mut bufs, &mut entries).unwrap();
+        for e in &entries {
+            if let RecvMsg::Data { len, .. } = e.msg {
+                got.push((bufs[e.buf_index][..len].to_vec(), e.from));
+            }
+        }
+    }
+    got
+}
+
+/// As documented: a failure after the first message ends the batch with
+/// the count sent so far, and resending the rest reports the error.
+#[test]
+fn batch_send_partial_failure() {
+    if !sctp_available() {
+        return;
+    }
+    let (client, server) = connected_pair(2);
+    let bad = SendInfo {
+        sid: 100, // beyond the two negotiated streams
+        ..Default::default()
+    };
+    let msgs = [
+        SendMsg::new(b"ok", SendInfo::default()),
+        SendMsg::new(b"bad", bad),
+        SendMsg::new(b"never", SendInfo::default()),
+    ];
+    assert_eq!(client.send_mmsg(&msgs).unwrap(), 1);
+    let err = client.send_mmsg(&msgs[1..]).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc_einval()));
+    assert_eq!(recv_batch_data(&server, 1)[0].0, b"ok");
+}
+
+fn libc_einval() -> i32 {
+    22 // EINVAL on Linux
+}
+
+/// One batch may carry a different destination per message, and a reused
+/// slot never keeps the previous call's address.
+#[test]
+fn batch_send_mixed_destinations() {
+    if !sctp_available() {
+        return;
+    }
+    let servers: Vec<SctpSocket> = (0..2)
+        .map(|_| {
+            let s = guarded(SctpSocket::new(Family::Ipv4, Style::OneToMany).unwrap());
+            s.bind(&localhost(0)).unwrap();
+            s.listen(8).unwrap();
+            s
+        })
+        .collect();
+    let [a, b] = [0, 1].map(|i| servers[i].local_addr().unwrap());
+    let client = guarded(SctpSocket::new(Family::Ipv4, Style::OneToMany).unwrap());
+    let info = SendInfo::default();
+
+    let batches: [&[SendMsg<'_>]; 2] = [
+        &[
+            SendMsg::to(b"a1", a, info),
+            SendMsg::to(b"b1", b, info),
+            SendMsg::to(b"a2", a, info),
+            SendMsg::to(b"b2", b, info),
+        ],
+        // Fewer entries, destinations swapped against the slots above.
+        &[SendMsg::to(b"b3", b, info), SendMsg::to(b"a3", a, info)],
+    ];
+    for msgs in batches {
+        let mut sent = 0;
+        while sent < msgs.len() {
+            sent += client.send_mmsg(&msgs[sent..]).unwrap();
+        }
+    }
+
+    let port = client.local_addr().unwrap().port();
+    for (server, expected) in servers.iter().zip([["a1", "a2", "a3"], ["b1", "b2", "b3"]]) {
+        let got = recv_batch_data(server, 3);
+        let payloads: Vec<&[u8]> = got.iter().map(|(p, _)| p.as_slice()).collect();
+        assert_eq!(payloads, expected.map(str::as_bytes));
+        assert!(got.iter().all(|(_, from)| from.unwrap().port() == port));
+    }
+}
+
+/// A batch larger than the kernel limit submits exactly 1024 messages on a
+/// blocking socket; the rest go in the next call.
+#[test]
+fn batch_send_caps_at_kernel_limit() {
+    if !sctp_available() {
+        return;
+    }
+    const TOTAL: usize = 1100;
+    let (client, server) = connected_pair(1);
+    client.set_nodelay(true).unwrap();
+    let receiver = thread::spawn(move || {
+        let got = recv_batch_data(&server, TOTAL);
+        for (i, (payload, _)) in got.iter().enumerate() {
+            assert_eq!(payload[..], (i as u32).to_be_bytes());
+        }
+    });
+    let payloads: Vec<[u8; 4]> = (0..TOTAL as u32).map(u32::to_be_bytes).collect();
+    let msgs: Vec<SendMsg<'_>> = payloads
+        .iter()
+        .map(|p| SendMsg::new(p, SendInfo::default()))
+        .collect();
+    assert_eq!(client.send_mmsg(&msgs).unwrap(), 1024);
+    assert_eq!(client.send_mmsg(&msgs[1024..]).unwrap(), TOTAL - 1024);
+    receiver.join().unwrap();
+}
+
+/// Batch I/O over IPv6, including the `sockaddr_in6` sender address.
+#[test]
+fn batch_ipv6_addresses() {
+    if !sctp_ipv6_available() {
+        return;
+    }
+    let loopback: SocketAddr = "[::1]:0".parse().unwrap();
+    let server = guarded(SctpSocket::new(Family::Ipv6, Style::OneToMany).unwrap());
+    server.bind(&loopback).unwrap();
+    server.listen(8).unwrap();
+    let dest = server.local_addr().unwrap();
+    let client = guarded(SctpSocket::new(Family::Ipv6, Style::OneToMany).unwrap());
+    let info = SendInfo::default();
+    let msgs = [
+        SendMsg::to(b"v6-1", dest, info),
+        SendMsg::to(b"v6-2", dest, info),
+    ];
+    let mut sent = 0;
+    while sent < msgs.len() {
+        sent += client.send_mmsg(&msgs[sent..]).unwrap();
+    }
+    let got = recv_batch_data(&server, 2);
+    let port = client.local_addr().unwrap().port();
+    for ((payload, from), expected) in got.iter().zip([b"v6-1", b"v6-2"]) {
+        assert_eq!(payload, expected);
+        let from = from.unwrap();
+        assert!(from.is_ipv6(), "{from}");
+        assert_eq!(from.port(), port);
+    }
 }

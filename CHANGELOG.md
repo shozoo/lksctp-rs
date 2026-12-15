@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 <!-- next-header -->
 ## [Unreleased] - ReleaseDate
 
+### Added
+- Batched message I/O with `sendmmsg(2)` / `recvmmsg(2)`: `send_mmsg` and
+  `recv_mmsg` on `SctpSocket`, `SctpStream`, and `SctpEndpoint`, with the new
+  `SendMsg` and `RecvEntry` types. A batch receive waits only for the first
+  item and reassembles notifications that span several buffers.
+- Readiness and non-waiting I/O on `SctpStream` and `SctpEndpoint`, modelled
+  on `tokio::net::UdpSocket`: `readable`, `writable`, `poll_recv_ready`,
+  `poll_send_ready`, `try_send_msg`, `try_recv_msg`, `try_send_mmsg`,
+  `try_recv_mmsg`, plus `try_send_msg_to` and `try_recv_msg_from` on
+  `SctpEndpoint`.
+
+### Changed
+- The `tokio` feature now requires Tokio 1.42 or later.
+
 ## [0.2.0] - 2026-10-20
 
 ### Added

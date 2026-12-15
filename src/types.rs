@@ -256,6 +256,71 @@ pub enum RecvMsg {
     Notification(Notification),
 }
 
+/// One outgoing message of a batch send
+/// ([`SctpSocket::send_mmsg`](crate::SctpSocket::send_mmsg)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendMsg<'a> {
+    buf: &'a [u8],
+    info: SendInfo,
+    addr: Option<SocketAddr>,
+}
+
+impl<'a> SendMsg<'a> {
+    /// A message for the association selected by `info` (like
+    /// [`send_msg`](crate::SctpSocket::send_msg)).
+    pub const fn new(buf: &'a [u8], info: SendInfo) -> SendMsg<'a> {
+        SendMsg {
+            buf,
+            info,
+            addr: None,
+        }
+    }
+
+    /// A message to an explicit peer address (like
+    /// [`send_msg_to`](crate::SctpSocket::send_msg_to)).
+    pub const fn to(buf: &'a [u8], addr: SocketAddr, info: SendInfo) -> SendMsg<'a> {
+        SendMsg {
+            buf,
+            info,
+            addr: Some(addr),
+        }
+    }
+
+    /// The payload.
+    pub const fn buf(&self) -> &'a [u8] {
+        self.buf
+    }
+
+    /// The per-message send parameters.
+    pub const fn info(&self) -> &SendInfo {
+        &self.info
+    }
+
+    /// The explicit destination, if any.
+    pub const fn addr(&self) -> Option<SocketAddr> {
+        self.addr
+    }
+}
+
+/// One item of a batch receive
+/// ([`SctpSocket::recv_mmsg`](crate::SctpSocket::recv_mmsg)).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct RecvEntry {
+    /// Index of the caller's buffer this item was received into. For
+    /// [`RecvMsg::Data`], the payload is `bufs[buf_index][..len]`. A
+    /// notification that did not fit one buffer occupies this and the
+    /// following buffers; it is reassembled and parsed, so the next entry
+    /// may skip indices.
+    pub buf_index: usize,
+    /// The received data or notification, with the same meaning as
+    /// [`recv_msg`](crate::SctpSocket::recv_msg)'s result.
+    pub msg: RecvMsg,
+    /// The peer address the item arrived from. Always `None` for
+    /// notifications, for which the kernel reports no address.
+    pub from: Option<SocketAddr>,
+}
+
 // -------------------------------------------------------------------------
 // Socket / association parameters
 // -------------------------------------------------------------------------
@@ -690,6 +755,23 @@ mod tests {
         assert!(f.contains(SendFlags::UNORDERED));
         assert!(!f.contains(SendFlags::ABORT));
         assert_eq!(f.bits(), 0x9);
+    }
+
+    #[test]
+    fn send_msg_accessors() {
+        let info = SendInfo {
+            sid: 3,
+            ppid: Ppid::M3UA,
+            ..Default::default()
+        };
+        let plain = SendMsg::new(b"abc", info);
+        assert_eq!(plain.buf(), b"abc");
+        assert_eq!(plain.info().sid, 3);
+        assert_eq!(plain.addr(), None);
+        let addr: std::net::SocketAddr = "192.0.2.1:2905".parse().unwrap();
+        let addressed = SendMsg::to(b"abc", addr, info);
+        assert_eq!(addressed.addr(), Some(addr));
+        assert_eq!(addressed.info(), plain.info());
     }
 
     #[test]

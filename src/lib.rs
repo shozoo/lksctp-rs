@@ -34,6 +34,6 @@ pub use notification::{
 pub use socket::SctpSocket;
 pub use types::{
     AssocId, AssocInfo, AssocState, AssocStats, AssocStatus, EventType, Family, InitParams,
-    PeerAddrInfo, PeerAddrParams, PeerAddrState, Ppid, RcvFlags, RcvInfo, RecvMsg, RtoInfo,
-    SackInfo, SendFlags, SendInfo, SppFlags, Style,
+    PeerAddrInfo, PeerAddrParams, PeerAddrState, Ppid, RcvFlags, RcvInfo, RecvEntry, RecvMsg,
+    RtoInfo, SackInfo, SendFlags, SendInfo, SendMsg, SppFlags, Style,
 };
