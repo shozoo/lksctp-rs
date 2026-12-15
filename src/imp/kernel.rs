@@ -44,6 +44,18 @@ fn checked_buffer_size(size: usize) -> io::Result<i32> {
     })
 }
 
+/// Byte length of a packed address list, which the bindx/connectx options
+/// take as an `int`; a list too long for that is refused rather than
+/// truncated.
+fn packed_len(len: usize) -> io::Result<i32> {
+    i32::try_from(len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "address list exceeds i32::MAX bytes",
+        )
+    })
+}
+
 /// Interprets a failed `SCTP_SOCKOPT_CONNECTX3`. `EINPROGRESS` means
 /// "establishment continues in the background" on a non-blocking socket,
 /// but the kernel returns the same value on a *blocking* socket whose
@@ -176,13 +188,14 @@ impl Socket {
 
     fn bindx(&self, addrs: &[SocketAddr], opt: i32) -> io::Result<()> {
         let packed = addr::pack_addr_list(addrs);
+        let len = packed_len(packed.len())?;
         cvt(unsafe {
             libc::setsockopt(
                 self.raw(),
                 sys::SOL_SCTP,
                 opt,
                 packed.as_ptr() as *const libc::c_void,
-                packed.len() as libc::socklen_t,
+                len as libc::socklen_t,
             )
         })?;
         Ok(())
@@ -260,7 +273,7 @@ impl Socket {
         let mut packed = addr::pack_addr_list(addrs);
         let mut param = sys::sctp_getaddrs_old {
             assoc_id: 0,
-            addr_num: packed.len() as i32,
+            addr_num: packed_len(packed.len())?,
             addrs: packed.as_mut_ptr(),
         };
         let mut len = size_of::<sys::sctp_getaddrs_old>() as libc::socklen_t;
@@ -938,6 +951,16 @@ impl std::fmt::Debug for Socket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn length_conversions_refuse_overflow() {
+        assert_eq!(checked_buffer_size(4096).unwrap(), 4096);
+        let err = checked_buffer_size(i32::MAX as usize + 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(packed_len(28).unwrap(), 28);
+        let err = packed_len(i32::MAX as usize + 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 
     #[test]
     fn connectx_in_progress_depends_on_blocking_mode() {
