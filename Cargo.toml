@@ -21,7 +21,7 @@ default = ["tokio"]
 tokio = ["dep:tokio"]
 
 [dependencies]
-tokio = { version = "1", features = ["net"], optional = true }
+tokio = { version = "1.42", features = ["net"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

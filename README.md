@@ -66,6 +66,7 @@ to those operations.
 | Association setup | `bind`, `listen`, `accept`, `connect`, `connectx`; `bindx_add`/`bindx_remove` for local multi-homing | SCTP one-to-one and one-to-many sockets, bindx/connectx options |
 | Message I/O | `send_msg`, `send_msg_to`, `recv_msg`, `recv_msg_from`; stream ID, PPID, flags, and association ID in `SendInfo`/`RcvInfo` | `sendmsg(2)`/`recvmsg(2)`, `SCTP_SNDINFO`/`SCTP_RCVINFO` |
 | Batched I/O | `send_mmsg` with per-message `SendMsg` (info and optional address); `recv_mmsg` into caller buffers, returning `RecvEntry` items | `sendmmsg(2)`/`recvmmsg(2)` with `MSG_WAITFORONE` |
+| Readiness | `readable`/`writable`, `poll_recv_ready`/`poll_send_ready`, and non-waiting `try_send_*`/`try_recv_*` on `SctpStream` and `SctpEndpoint` | Tokio `AsyncFd` readiness over nonblocking syscalls |
 | Notifications | Per-event subscriptions and parsed association, path, shutdown, send-failure, sender-dry, and other notifications | `SCTP_EVENT` |
 | Socket tuning | INIT parameters, `SCTP_NODELAY`, send/receive buffers, `SO_REUSEADDR`, and one-to-one `SCTP_REUSE_PORT` | `SCTP_INITMSG`, socket options |
 | Association tuning | Retransmission limit and cookie life, RTO bounds, delayed SACK delay and frequency | `SCTP_ASSOCINFO`, `SCTP_RTOINFO`, `SCTP_DELAYED_SACK` |

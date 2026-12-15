@@ -8,6 +8,7 @@
 //! trivially unreachable while keeping every signature compiling.
 
 use std::io;
+use std::task::{Context, Poll};
 
 use crate::imp;
 
@@ -95,6 +96,87 @@ where
     #[cfg(not(target_os = "linux"))]
     {
         let _ = &mut f;
+        match *io {}
+    }
+}
+
+/// Waits until the socket may be readable. Readiness persists until a
+/// `try_read` operation reports `WouldBlock`.
+pub(crate) async fn readable(io: &Io) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        io.readable().await.map(drop)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match *io {}
+    }
+}
+
+/// Waits until the socket may be writable; see [`readable`].
+pub(crate) async fn writable(io: &Io) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        io.writable().await.map(drop)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match *io {}
+    }
+}
+
+/// Polls for read readiness, registering `cx` for a wakeup.
+pub(crate) fn poll_read_ready(io: &Io, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    #[cfg(target_os = "linux")]
+    {
+        io.poll_read_ready(cx).map_ok(drop)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cx;
+        match *io {}
+    }
+}
+
+/// Polls for write readiness, registering `cx` for a wakeup.
+pub(crate) fn poll_write_ready(io: &Io, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    #[cfg(target_os = "linux")]
+    {
+        io.poll_write_ready(cx).map_ok(drop)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cx;
+        match *io {}
+    }
+}
+
+/// Runs `f` once if the socket is known readable, clearing that readiness
+/// when it reports `WouldBlock`; otherwise returns `WouldBlock` at once.
+pub(crate) fn try_read<T>(io: &Io, f: impl FnOnce(&imp::Socket) -> io::Result<T>) -> io::Result<T> {
+    #[cfg(target_os = "linux")]
+    {
+        io.try_io(tokio::io::Interest::READABLE, f)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = f;
+        match *io {}
+    }
+}
+
+/// The write counterpart of [`try_read`].
+pub(crate) fn try_write<T>(
+    io: &Io,
+    f: impl FnOnce(&imp::Socket) -> io::Result<T>,
+) -> io::Result<T> {
+    #[cfg(target_os = "linux")]
+    {
+        io.try_io(tokio::io::Interest::WRITABLE, f)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = f;
         match *io {}
     }
 }
@@ -532,3 +614,96 @@ macro_rules! impl_listener_sockopts {
 }
 
 pub(crate) use impl_listener_sockopts;
+
+/// Readiness and non-waiting (`try_*`) I/O shared by streams and
+/// endpoints, modelled on [`tokio::net::UdpSocket`].
+macro_rules! impl_readiness_io {
+    ($ty:ty) => {
+        impl $ty {
+            /// Waits until the socket may have a message or notification to
+            /// receive. Pair with the `try_recv_*` methods: readiness can be
+            /// spurious, so those may still return `WouldBlock`, which also
+            /// resets it.
+            ///
+            /// Cancellation is safe.
+            pub async fn readable(&self) -> std::io::Result<()> {
+                crate::net::common::readable(&self.io).await
+            }
+
+            /// Waits until the socket may accept a message. Pair with the
+            /// `try_send_*` methods, which may still return `WouldBlock`.
+            ///
+            /// Cancellation is safe.
+            pub async fn writable(&self) -> std::io::Result<()> {
+                crate::net::common::writable(&self.io).await
+            }
+
+            /// Polls for receive readiness, for use in hand-written
+            /// futures and `poll` functions. On `Pending`, the waker in
+            /// `cx` is woken once the socket becomes readable; only the
+            /// most recent waker is kept.
+            pub fn poll_recv_ready(
+                &self,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                crate::net::common::poll_read_ready(&self.io, cx)
+            }
+
+            /// Polls for send readiness; see
+            /// [`poll_recv_ready`](Self::poll_recv_ready).
+            pub fn poll_send_ready(
+                &self,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                crate::net::common::poll_write_ready(&self.io, cx)
+            }
+
+            /// Tries to send one message without waiting; `WouldBlock` when
+            /// the send buffer is full. See `send_msg`.
+            pub fn try_send_msg(
+                &self,
+                buf: &[u8],
+                info: &crate::SendInfo,
+            ) -> std::io::Result<usize> {
+                crate::net::common::try_write(&self.io, |s| s.send_msg(buf, None, info))
+            }
+
+            /// Tries to receive one message or notification without
+            /// waiting; `WouldBlock` when none is queued. See `recv_msg`.
+            pub fn try_recv_msg(&self, buf: &mut [u8]) -> std::io::Result<crate::RecvMsg> {
+                crate::net::common::try_read(&self.io, |s| s.recv_msg(buf, false).map(|(m, _)| m))
+            }
+
+            /// Tries to send a batch with one `sendmmsg(2)` without
+            /// waiting, returning how many messages were sent (a prefix of
+            /// `msgs`); `WouldBlock` when not even the first fits. An empty
+            /// `msgs` returns 0.
+            #[doc(alias = "sendmmsg")]
+            pub fn try_send_mmsg(&self, msgs: &[crate::SendMsg<'_>]) -> std::io::Result<usize> {
+                if msgs.is_empty() {
+                    return Ok(0);
+                }
+                crate::net::common::try_write(&self.io, |s| s.send_mmsg(msgs))
+            }
+
+            /// Tries to receive a batch with one `recvmmsg(2)` without
+            /// waiting, replacing the contents of `out`; `WouldBlock` when
+            /// nothing is queued. No buffers returns 0. See
+            /// [`SctpSocket::recv_mmsg`](crate::SctpSocket::recv_mmsg).
+            #[doc(alias = "recvmmsg")]
+            pub fn try_recv_mmsg<B: AsMut<[u8]>>(
+                &self,
+                bufs: &mut [B],
+                out: &mut Vec<crate::RecvEntry>,
+            ) -> std::io::Result<usize> {
+                if bufs.is_empty() {
+                    out.clear();
+                    return Ok(0);
+                }
+                crate::net::common::try_read(&self.io, |s| s.recv_mmsg(bufs, out))
+            }
+        }
+    };
+}
+
+pub(crate) use impl_readiness_io;

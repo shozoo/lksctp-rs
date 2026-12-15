@@ -124,6 +124,24 @@ impl SctpEndpoint {
         common::read_op(&self.io, |s| s.recv_msg(buf, true)).await
     }
 
+    /// Tries to send one message to an explicit peer address without
+    /// waiting; `WouldBlock` when the send buffer is full. See
+    /// [`send_msg_to`](Self::send_msg_to).
+    pub fn try_send_msg_to(
+        &self,
+        buf: &[u8],
+        addr: &SocketAddr,
+        info: &SendInfo,
+    ) -> io::Result<usize> {
+        common::try_write(&self.io, |s| s.send_msg(buf, Some(addr), info))
+    }
+
+    /// Like [`try_recv_msg`](Self::try_recv_msg), additionally reporting
+    /// the peer address the message arrived from.
+    pub fn try_recv_msg_from(&self, buf: &mut [u8]) -> io::Result<(RecvMsg, Option<SocketAddr>)> {
+        common::try_read(&self.io, |s| s.recv_msg(buf, true))
+    }
+
     /// Sends several messages with one `sendmmsg(2)` call, returning how
     /// many were sent (always a prefix of `msgs`).
     ///
@@ -171,6 +189,7 @@ impl SctpEndpoint {
 }
 
 common::impl_common_sockopts!(SctpEndpoint);
+common::impl_readiness_io!(SctpEndpoint);
 
 /// Builder for [`SctpEndpoint`].
 #[derive(Debug)]

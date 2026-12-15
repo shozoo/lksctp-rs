@@ -1401,3 +1401,130 @@ async fn async_batch_stream_and_endpoint() {
     }
     assert_eq!(got, [b"first".to_vec(), b"second".to_vec()]);
 }
+
+/// Receives one data message with the readiness + `try_*` pattern,
+/// skipping notifications.
+async fn try_recv_data(stream: &SctpStream, buf: &mut [u8]) -> usize {
+    loop {
+        t(stream.readable()).await.unwrap();
+        match stream.try_recv_msg(buf) {
+            Ok(RecvMsg::Data { len, .. }) => return len,
+            Ok(RecvMsg::Notification(_)) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("try_recv_msg: {e}"),
+        }
+    }
+}
+
+/// `readable`/`writable`, `poll_*_ready` and the `try_*` methods on
+/// streams and endpoints.
+#[tokio::test]
+async fn readiness_and_try_io() {
+    use std::future::poll_fn;
+    use std::io::ErrorKind::WouldBlock;
+    use std::task::Poll;
+
+    if !sctp_available() {
+        return;
+    }
+    let listener = SctpListener::bind(localhost(0)).unwrap();
+    let dest = listener.local_addr().unwrap();
+    let (client, accepted) = tokio::join!(t(SctpStream::connect(dest)), t(listener.accept()));
+    let client = client.unwrap();
+    let (server, _) = accepted.unwrap();
+    let mut buf = [0u8; 64];
+
+    // Nothing queued: the try methods return WouldBlock without waiting,
+    // and readiness is then cleared, so polling it is Pending.
+    assert_eq!(
+        server.try_recv_msg(&mut buf).unwrap_err().kind(),
+        WouldBlock
+    );
+    let mut bufs = vec![vec![0u8; 64]; 4];
+    let mut entries: Vec<RecvEntry> = Vec::new();
+    assert_eq!(
+        server
+            .try_recv_mmsg(&mut bufs, &mut entries)
+            .unwrap_err()
+            .kind(),
+        WouldBlock
+    );
+    assert!(
+        poll_fn(|cx| Poll::Ready(server.poll_recv_ready(cx)))
+            .await
+            .is_pending()
+    );
+    // Empty batches are a no-op rather than a readiness question.
+    let mut none: [Vec<u8>; 0] = [];
+    assert_eq!(server.try_recv_mmsg(&mut none, &mut entries).unwrap(), 0);
+    assert_eq!(client.try_send_mmsg(&[]).unwrap(), 0);
+
+    t(client.writable()).await.unwrap();
+    t(poll_fn(|cx| client.poll_send_ready(cx))).await.unwrap();
+    assert_eq!(
+        client.try_send_msg(b"one", &SendInfo::default()).unwrap(),
+        3
+    );
+    t(poll_fn(|cx| server.poll_recv_ready(cx))).await.unwrap();
+    let len = try_recv_data(&server, &mut buf).await;
+    assert_eq!(&buf[..len], b"one");
+
+    let msgs = [
+        SendMsg::new(b"two", SendInfo::default()),
+        SendMsg::new(b"three", SendInfo::default()),
+    ];
+    let mut sent = 0;
+    while sent < msgs.len() {
+        t(client.writable()).await.unwrap();
+        match client.try_send_mmsg(&msgs[sent..]) {
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == WouldBlock => {}
+            Err(e) => panic!("try_send_mmsg: {e}"),
+        }
+    }
+    let mut got = Vec::new();
+    while got.len() < 2 {
+        t(server.readable()).await.unwrap();
+        match server.try_recv_mmsg(&mut bufs, &mut entries) {
+            Ok(_) => {
+                for entry in &entries {
+                    if let RecvMsg::Data { len, .. } = entry.msg {
+                        got.push(bufs[entry.buf_index][..len].to_vec());
+                    }
+                }
+            }
+            Err(e) if e.kind() == WouldBlock => {}
+            Err(e) => panic!("try_recv_mmsg: {e}"),
+        }
+    }
+    assert_eq!(got, [b"two".to_vec(), b"three".to_vec()]);
+
+    // One-to-many: explicit destination and reported source address.
+    let ep_server = SctpEndpoint::bind(localhost(0)).unwrap();
+    let ep_addr = ep_server.local_addr().unwrap();
+    let ep_client = SctpEndpoint::bind(localhost(0)).unwrap();
+    loop {
+        t(ep_client.writable()).await.unwrap();
+        match ep_client.try_send_msg_to(b"hello", &ep_addr, &SendInfo::default()) {
+            Ok(n) => {
+                assert_eq!(n, 5);
+                break;
+            }
+            Err(e) if e.kind() == WouldBlock => {}
+            Err(e) => panic!("try_send_msg_to: {e}"),
+        }
+    }
+    loop {
+        t(ep_server.readable()).await.unwrap();
+        match ep_server.try_recv_msg_from(&mut buf) {
+            Ok((RecvMsg::Data { len, .. }, from)) => {
+                assert_eq!(&buf[..len], b"hello");
+                assert_eq!(from.unwrap().port(), ep_client.local_addr().unwrap().port());
+                break;
+            }
+            Ok((RecvMsg::Notification(_), _)) => {}
+            Err(e) if e.kind() == WouldBlock => {}
+            Err(e) => panic!("try_recv_msg_from: {e}"),
+        }
+    }
+}
